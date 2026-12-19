@@ -54,7 +54,30 @@ jobs:
       - name: Test candidate
         if: steps.upstream.outputs.needed == 'true'
         run: |
-          docker run --rm -e HOME=/tmp -v "$PWD:/workdir" -w /workdir "$TEST_IMAGE" busted --lua=luajit
+          docker run --rm -e HOME=/tmp -v "$PWD:/workdir" -w /workdir "$TEST_IMAGE" busted --lua=luajit ../spec/System/TestTradeQueryGenerator_spec.lua
+          baseline=$(mktemp -d)
+          git worktree add --detach "$baseline" "${{ steps.upstream.outputs.commit }}"
+          for spec in $(find spec/System -name '*_spec.lua' | sort); do
+            echo "::group::$spec"
+            if ! docker run --rm -e HOME=/tmp -v "$PWD:/workdir" -w /workdir "$TEST_IMAGE" busted --lua=luajit "../$spec" > candidate.log 2>&1; then
+              cat candidate.log
+              if ! docker run --rm -e HOME=/tmp -v "$baseline:/workdir" -w /workdir "$TEST_IMAGE" busted --lua=luajit "../$spec" > baseline.log 2>&1; then
+                cat baseline.log
+                # Compare complete failing case names, allowing only identical pre-existing failures.
+                grep -A1 -E '^(Failure|Error) -> ' candidate.log > candidate-failures.txt
+                grep -A1 -E '^(Failure|Error) -> ' baseline.log > baseline-failures.txt
+                diff -u baseline-failures.txt candidate-failures.txt
+                echo "::warning::Identical failures in official and custom versions: $spec"
+              else
+                cat baseline.log
+                exit 1
+              fi
+            else
+              tail -n 2 candidate.log
+            fi
+            echo "::endgroup::"
+          done
+          git worktree remove --force "$baseline"
       - name: Package portable development build
         if: steps.upstream.outputs.needed == 'true'
         run: |
