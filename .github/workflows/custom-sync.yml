@@ -1,0 +1,68 @@
+name: Sync official stable releases
+
+on:
+  schedule:
+    - cron: '17 12 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: custom-stable-release
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    if: github.repository == 'caprucho/PathOfBuilding-PoE2'
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: PathOfBuildingCommunity/PathOfBuilding-PoE2
+      TEST_IMAGE: ghcr.io/pathofbuildingcommunity/pathofbuilding-tests:latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: custom-stable
+          fetch-depth: 0
+      - name: Find latest official stable release
+        id: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          custom_tag="custom-$tag"
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" "refs/tags/$tag"
+          upstream_commit=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$upstream_commit" HEAD && gh release view "$custom_tag" >/dev/null 2>&1; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "tag=$custom_tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$upstream_commit" >> "$GITHUB_OUTPUT"
+      - name: Incorporate upstream while preserving custom changes
+        if: steps.upstream.outputs.needed == 'true'
+        env:
+          UPSTREAM_COMMIT: ${{ steps.upstream.outputs.commit }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git merge --no-edit "$UPSTREAM_COMMIT"
+          git diff --check HEAD
+      - name: Test candidate
+        if: steps.upstream.outputs.needed == 'true'
+        run: |
+          docker run --rm -e HOME=/tmp -v "$PWD:/workdir" -w /workdir "$TEST_IMAGE" busted --lua=luajit
+      - name: Package portable development build
+        if: steps.upstream.outputs.needed == 'true'
+        run: |
+          git archive --format=zip --prefix=PoB2-Custom/ --output=PoB2-Custom-Portable.zip HEAD runtime src manifest.xml LICENSE.md changelog.txt help.txt
+      - name: Publish tested branch and release
+        if: steps.upstream.outputs.needed == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          git push origin HEAD:custom-stable
+          gh release create "$RELEASE_TAG" PoB2-Custom-Portable.zip --target "$(git rev-parse HEAD)" --title "PoB2 Custom $RELEASE_TAG" --notes "Official stable PoB2 with custom changes. Portable development build; built-in upstream updates disabled. Extract into a separate folder and run runtime/Path{space}of{space}Building-PoE2.exe."
